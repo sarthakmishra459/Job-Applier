@@ -23,7 +23,7 @@
   [== Work Experience]
   #v(2pt)
   #for job in experience [
-    #grid(columns: (1fr, auto), [*#job.title* — #job.company], [_#job.dates_])
+    #grid(columns: (1fr, auto), [#text(weight: "bold")[#job.title] — #job.company], [#text(style: "italic")[#job.dates]])
     #v(1pt)
     #for point in job.bullets [- #point]
     #v(3pt)
@@ -33,7 +33,7 @@
     [== Selected Projects]
     #v(2pt)
     #for project in projects [
-      #grid(columns: (1fr, auto), [*#project.name*], [_#project.dates_])
+      #grid(columns: (1fr, auto), [#text(weight: "bold")[#project.name]], [#text(style: "italic")[#project.dates]])
       #text(size: 8.5pt, fill: rgb("#374151"))[#project.technologies.join(", ")]
       #for point in project.bullets [- #point]
       #v(2pt)
@@ -44,7 +44,7 @@
     [== Education]
     #v(2pt)
     #for item in education [
-      #grid(columns: (1fr, auto), [*#item.degree* — #item.institution], [_#item.dates_])
+      #grid(columns: (1fr, auto), [#text(weight: "bold")[#item.degree] — #item.institution], [#text(style: "italic")[#item.dates]])
       #item.cgpa \ 
       #item.coursework.join(", ")
     ]

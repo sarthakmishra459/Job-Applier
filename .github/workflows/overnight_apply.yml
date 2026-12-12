@@ -37,9 +37,9 @@ jobs:
           GROQ_RESUME_MODEL: openai/gpt-oss-20b
           GROQ_REASONING_MODEL: openai/gpt-oss-120b
           GROQ_TIMEOUT_SECONDS: '90'
-          GROQ_RETRIES: '3'
+          GROQ_RETRIES: '1'
           GROQ_JSON_MODE: '0'
-          GROQ_MAX_COMPLETION_TOKENS: '1800'
+          GROQ_MAX_COMPLETION_TOKENS: '1400'
           PROFILE_TRUTH: ${{ secrets.PROFILE_TRUTH }}
           JOB_SOURCES: ${{ secrets.JOB_SOURCES }}
           JOBSPY_ENABLED: '1'

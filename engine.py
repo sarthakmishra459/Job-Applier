@@ -238,7 +238,7 @@ def call_groq_with_fallback(client: Groq, primary_model: str, fallback_model: st
                 kwargs: dict[str, Any] = {"model": model, "messages": messages, "temperature": temperature}
                 if os.environ.get("GROQ_JSON_MODE", "0") == "1":
                     kwargs["response_format"] = {"type": "json_object"}
-                kwargs["max_tokens"] = int(os.environ.get("GROQ_MAX_COMPLETION_TOKENS", "1800"))
+                kwargs["max_tokens"] = int(os.environ.get("GROQ_MAX_COMPLETION_TOKENS", "1400"))
                 response = client.chat.completions.create(**kwargs)
                 return clean_llm_json_response(response.choices[0].message.content or "")
             except Exception as exc:
@@ -264,7 +264,7 @@ def generate_tailored_pdf(jd_text: str, output_pdf_path: str, profile: dict[str,
                      for p in profile.get("projects", [])],
     }
     prompt = f"""Tailor this candidate's resume to the job description.
-Do not invent technologies, metrics, employers, dates, or experience. Mirror relevant JD terminology only when supported by the profile. Select 3-4 bullets per role.
+Do not invent technologies, metrics, employers, dates, or experience. Mirror relevant JD terminology only when supported by the profile. Select at most 2 concise bullets per role.
 Return only JSON with summary (string), skills (array of strings), and experience (array of objects with title, company, dates, bullets).
 
 Relevant Candidate Facts:
