@@ -32,3 +32,7 @@ Do not use `my.greenhouse.io/dashboard` for discovery. That is a candidate dashb
 These feeds expose public job postings without logging in. Applications are opened at the public posting URL. If a company requires login, CAPTCHA, or a private portal, the engine records the job as blocked rather than bypassing that protection. Lever documents its Postings API as publicly accessible, and Ashby documents its public job-posting API. See the official [Lever Postings API](https://hire.lever.co/developer/support) and [Ashby public job posting API](https://developers.ashbyhq.com/docs/public-job-posting-api).
 
 The engine deduplicates by URL, retries failed applications up to `MAX_ATTEMPTS`, and stores outcomes in `applications.db`. `RUN_ONCE=1` is the safest smoke test before enabling unattended submissions.
+
+### Groq connection troubleshooting
+
+The engine performs a Groq preflight before opening application pages. `API reachable and key accepted` means the runner can reach Groq and the repository secret is valid. HTTP 401 means the `GROQ_API_KEY` Actions secret is missing, expired, or revoked; replace it in **Settings → Secrets and variables → Actions → Repository secrets**. A network error means the runner cannot reach `api.groq.com`, so retry from a fresh workflow run or use a self-hosted runner/network that permits outbound HTTPS. Never paste the key into workflow YAML or logs.

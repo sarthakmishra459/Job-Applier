@@ -197,6 +197,29 @@ def clean_llm_json_response(raw_text: str) -> dict[str, Any]:
         return json.loads(match.group(0))
 
 
+def groq_preflight(api_key: str) -> None:
+    """Separate network/auth failures from model-generation failures."""
+    try:
+        response = requests.get(
+            "https://api.groq.com/openai/v1/models",
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=20,
+        )
+    except requests.RequestException as exc:
+        raise RuntimeError(f"Cannot reach api.groq.com from this runner: {type(exc).__name__}: {exc}") from exc
+    if response.status_code == 401:
+        raise RuntimeError("Groq rejected GROQ_API_KEY (HTTP 401). Replace the GitHub Actions secret with a newly generated key.")
+    if response.status_code >= 400:
+        raise RuntimeError(f"Groq preflight failed with HTTP {response.status_code}: {response.text[:200]}")
+    print(f"[GROQ] API reachable and key accepted; {len(response.json().get('data', []))} models listed")
+
+
+def describe_groq_error(exc: Exception) -> str:
+    cause = exc.__cause__ or exc.__context__
+    detail = f"; cause={type(cause).__name__}: {cause}" if cause else ""
+    return f"{type(exc).__name__}: {exc}{detail}"
+
+
 def call_groq_with_fallback(client: Groq, primary_model: str, fallback_model: str,
                             messages: list[dict[str, str]], temperature: float = 0.1) -> dict[str, Any]:
     errors: list[str] = []
@@ -210,7 +233,7 @@ def call_groq_with_fallback(client: Groq, primary_model: str, fallback_model: st
                 response = client.chat.completions.create(**kwargs)
                 return clean_llm_json_response(response.choices[0].message.content or "")
             except Exception as exc:
-                errors.append(f"{model} attempt {attempt}/{retry_count}: {exc}")
+                errors.append(f"{model} attempt {attempt}/{retry_count}: {describe_groq_error(exc)}")
                 print(f"[WARN] {errors[-1]}", file=sys.stderr)
                 if attempt < retry_count:
                     time.sleep(min(10, 2 ** attempt))
@@ -306,6 +329,7 @@ def execute_job_pipeline(job_list: list[dict[str, Any]], profile: dict[str, Any]
         raise RuntimeError("GROQ_API_KEY environment variable is missing.")
     profile = profile or load_profile()
     base_resume_text = load_base_resume_text()
+    groq_preflight(api_key)
     timeout = float(os.environ.get("GROQ_TIMEOUT_SECONDS", "90"))
     client = Groq(api_key=api_key, timeout=timeout, max_retries=0)
     conn = sqlite3.connect(ROOT / "applications.db")
