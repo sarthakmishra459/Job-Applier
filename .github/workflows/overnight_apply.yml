@@ -1,0 +1,52 @@
+name: Autonomous Overnight Job Applier
+
+on:
+  schedule:
+    # GitHub may delay scheduled jobs; use a long-lived worker for sub-minute response.
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: job-applier-group
+  cancel-in-progress: false
+
+jobs:
+  run-engine:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - name: Install Typst
+        uses: typst-community/setup-typst@v3
+      - name: Install dependencies and browser
+        run: |
+          pip install -r requirements.txt
+          playwright install chromium --with-deps
+      - name: Run engine
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          PROFILE_TRUTH: ${{ secrets.PROFILE_TRUTH }}
+          JOB_SOURCES: ${{ secrets.JOB_SOURCES }}
+          JOBSPY_ENABLED: '1'
+          JOBSPY_SITES: '["indeed","linkedin","zip_recruiter","glassdoor","naukri"]'
+          JOBSPY_LOCATIONS: '["India","Remote"]'
+          JOBSPY_RESULTS: '25'
+          JOBSPY_HOURS_OLD: '72'
+          RUN_ONCE: '1'
+          MATCH_THRESHOLD: '0.45'
+        run: python engine.py
+      - name: Persist application state
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add applications.db
+          git diff --cached --quiet || (git commit -m "chore: persist applied jobs database [skip ci]" && git push origin HEAD:main)

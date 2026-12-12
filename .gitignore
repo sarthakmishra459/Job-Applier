@@ -1,0 +1,7 @@
+profile_truth.json
+.env
+*.env
+temp_generated_resume.typ
+resume_*.pdf
+__pycache__/
+*.py[cod]

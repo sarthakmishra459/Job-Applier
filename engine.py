@@ -1,0 +1,378 @@
+"""Overnight ATS application engine.
+
+Secrets and profile data are loaded only when the pipeline is run, so this module
+can be imported for validation and unit testing without external configuration.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from groq import Groq
+from playwright.sync_api import Page, sync_playwright
+import requests
+from dotenv import load_dotenv
+from pypdf import PdfReader
+from docx import Document
+
+ROOT = Path(__file__).resolve().parent
+load_dotenv(ROOT / ".env")
+MODEL_RESUME = "llama-3.3-70b-versatile"
+MODEL_REASONING = "deepseek-r1-distill-llama-70b"
+DISCOVERY_TIMEOUT = 30
+
+
+def env_json(name: str, default: Any) -> Any:
+    raw = os.environ.get(name)
+    return json.loads(raw) if raw else default
+
+
+def normalize_job(job: dict[str, Any], source: str) -> dict[str, Any]:
+    """Convert Greenhouse, Lever, and Ashby records to one internal shape."""
+    if source == "greenhouse":
+        return {"url": job.get("absolute_url", ""), "company": job.get("company_name", ""),
+                "title": job.get("title", ""), "location": (job.get("location") or {}).get("name", ""),
+                "description": job.get("content", ""), "job_type": job.get("metadata", ""), "published_at": job.get("updated_at", "")}
+    if source == "lever":
+        categories = job.get("categories") or {}
+        return {"url": job.get("hostedUrl", ""), "company": job.get("categories", {}).get("team", ""),
+                "title": job.get("text", ""), "location": categories.get("location", ""),
+                "description": job.get("descriptionPlain", "") + "\n" + job.get("additionalPlain", ""),
+                "job_type": categories.get("commitment", ""),
+                "published_at": job.get("createdAt", "")}
+    return {"url": job.get("jobUrl", "") or job.get("applyUrl", ""), "company": "",
+            "title": job.get("title", ""), "location": (job.get("location") or {}).get("name", "") if isinstance(job.get("location"), dict) else job.get("location", ""),
+            "description": job.get("descriptionPlain", "") or job.get("description", ""),
+            "job_type": job.get("employmentType", "") or job.get("employment_type", ""),
+            "published_at": job.get("publishedAt", "")}
+
+
+def discover_jobs(sources: list[dict[str, str]]) -> list[dict[str, Any]]:
+    """Poll the official public ATS feeds configured in JOB_SOURCES."""
+    found: list[dict[str, Any]] = []
+    session = requests.Session()
+    session.headers.update({"User-Agent": "job-applier/1.0 (ATS feed reader)"})
+    for source in sources:
+        kind = source["kind"].lower()
+        token = source.get("token") or source.get("board") or source.get("site")
+        if not token:
+            print(f"[WARN] Missing board token in source: {source}", file=sys.stderr); continue
+        if kind == "greenhouse":
+            endpoint = f"https://boards-api.greenhouse.io/v1/boards/{token}/jobs?content=true"
+        elif kind == "lever":
+            endpoint = f"https://api.lever.co/v0/postings/{token}?mode=json"
+        elif kind == "ashby":
+            endpoint = f"https://api.ashbyhq.com/posting-api/job-board/{token}"
+        else:
+            print(f"[WARN] Unsupported source kind: {kind}", file=sys.stderr); continue
+        try:
+            response = session.get(endpoint, timeout=DISCOVERY_TIMEOUT)
+            response.raise_for_status()
+            payload = response.json()
+            records = payload.get("jobs", []) if isinstance(payload, dict) else payload
+            for record in records:
+                job = normalize_job(record, kind)
+                if job["url"]:
+                    job["source"] = kind
+                    job["board"] = token
+                    if not job["company"]: job["company"] = source.get("company", token)
+                    found.append(job)
+            print(f"[DISCOVERY] {kind}/{token}: {len(records)} openings")
+        except Exception as exc:
+            print(f"[WARN] Discovery failed for {kind}/{token}: {exc}", file=sys.stderr)
+    return found
+
+
+def discover_jobs_with_jobspy(profile: dict[str, Any]) -> list[dict[str, Any]]:
+    """Broad discovery adapter for public job-board search results.
+
+    JobSpy is intentionally discovery-only; application submission still goes
+    through the original posting URL and the engine's normal safety checks.
+    """
+    try:
+        from jobspy import scrape_jobs
+    except Exception as exc:
+        raise RuntimeError("Install python-jobspy or disable JOBSPY_ENABLED") from exc
+    preferences = profile.get("preferences", {})
+    sites = env_json("JOBSPY_SITES", ["indeed", "linkedin", "zip_recruiter", "glassdoor", "naukri"])
+    locations = env_json("JOBSPY_LOCATIONS", ["India", "Remote"])
+    titles = preferences.get("search_terms") or preferences.get("target_titles", ["Software Engineer"])
+    found: list[dict[str, Any]] = []
+    for title in titles:
+        for location in locations:
+            try:
+                rows = scrape_jobs(site_name=sites, search_term=title, location=location,
+                                   results_wanted=int(os.environ.get("JOBSPY_RESULTS", "25")),
+                                   hours_old=int(os.environ.get("JOBSPY_HOURS_OLD", "72")),
+                                   country_indeed="India" if location == "India" else "USA")
+                for row in rows.to_dict("records"):
+                    url = row.get("job_url") or row.get("job_url_direct")
+                    if not url:
+                        continue
+                    found.append({"url": url, "company": row.get("company", "Unknown"),
+                                  "title": row.get("title", ""), "location": row.get("location", location),
+                                  "description": row.get("description", ""), "job_type": row.get("job_type", ""),
+                                  "source": row.get("site", "jobspy")})
+            except Exception as exc:
+                print(f"[WARN] JobSpy search failed for {title}/{location}: {exc}", file=sys.stderr)
+    unique = {job["url"]: job for job in found}
+    print(f"[DISCOVERY] JobSpy found {len(unique)} unique openings")
+    return list(unique.values())
+
+
+def score_job(job: dict[str, Any], profile: dict[str, Any]) -> tuple[float, list[str]]:
+    """Score an opening using profile skills, target titles, location, and preferences."""
+    text = f"{job.get('title', '')} {job.get('description', '')}".lower()
+    skills = [str(s) for s in profile.get("master_skills", [])]
+    hits = [skill for skill in skills if re.search(r"(?<![a-z0-9])" + re.escape(skill.lower()) + r"(?![a-z0-9])", text)]
+    preferences = profile.get("preferences", {})
+    job_type = str(job.get("job_type", "")).lower()
+    if preferences.get("full_time_only") and job_type and any(term in job_type for term in ("intern", "part-time", "contract", "temporary", "freelance")):
+        return 0.0, []
+    wanted_titles = preferences.get("target_titles", ["software engineer", "backend engineer", "full stack", "platform engineer", "python engineer"])
+    title_hit = any(str(title).lower() in job.get("title", "").lower() for title in wanted_titles)
+    location = f"{job.get('location', '')} {job.get('description', '')}".lower()
+    remote = any(term in location for term in ("remote", "distributed", "work from home"))
+    remote_pref = str(preferences.get("remote_preference", "")).lower()
+    open_to_all_work_modes = any(term in remote_pref for term in ("hybrid", "office", "open to"))
+    foreign_remote_only = bool(preferences.get("foreign_onsite_or_hybrid_allowed") is False and preferences.get("foreign_remote_allowed_without_visa"))
+    india_role = any(term in location for term in ("india", "hyderabad", "bengaluru", "bangalore", "mumbai", "delhi", "pune", "chennai", "noida", "gurugram", "gurgaon"))
+    location_ok = (india_role and open_to_all_work_modes) or (foreign_remote_only and remote) or (not foreign_remote_only and (open_to_all_work_modes or remote or "remote" not in remote_pref))
+    score = min(1.0, len(hits) / max(5, min(10, len(skills) or 5)) * 0.65 + (0.2 if title_hit else 0) + (0.15 if location_ok else 0))
+    return round(score, 3), hits
+
+
+def load_profile() -> dict[str, Any]:
+    raw = os.environ.get("PROFILE_TRUTH")
+    path = ROOT / "profile_truth.json"
+    if raw:
+        return json.loads(raw)
+    if path.exists():
+        return json.loads(path.read_text(encoding="utf-8"))
+    raise RuntimeError("Set PROFILE_TRUTH or create profile_truth.json from the example.")
+
+
+def load_base_resume_text() -> str:
+    """Extract the committed editable resume so tailoring starts from the real resume."""
+    configured = os.environ.get("BASE_RESUME_PATH", "AI_Resume.docx")
+    path = Path(configured)
+    if not path.is_absolute():
+        path = ROOT / path
+    if not path.exists():
+        print(f"[WARN] Base resume not found at {path}; using profile truth only.", file=sys.stderr)
+        return ""
+    try:
+        if path.suffix.lower() == ".docx":
+            document = Document(str(path))
+            paragraphs = [paragraph.text for paragraph in document.paragraphs if paragraph.text.strip()]
+            for table in document.tables:
+                for row in table.rows:
+                    paragraphs.append(" | ".join(cell.text.strip() for cell in row.cells))
+            return "\n".join(paragraphs)[:30000]
+        reader = PdfReader(str(path))
+        return "\n".join(page.extract_text() or "" for page in reader.pages)[:30000]
+    except Exception as exc:
+        print(f"[WARN] Could not extract base resume {path}: {exc}; using profile truth only.", file=sys.stderr)
+        return ""
+
+
+def clean_llm_json_response(raw_text: str) -> dict[str, Any]:
+    cleaned = re.sub(r"<think>.*?</think>", "", raw_text, flags=re.DOTALL | re.IGNORECASE).strip()
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE | re.DOTALL).strip()
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+        if not match:
+            raise
+        return json.loads(match.group(0))
+
+
+def call_groq_with_fallback(client: Groq, primary_model: str, fallback_model: str,
+                            messages: list[dict[str, str]], temperature: float = 0.1) -> dict[str, Any]:
+    errors: list[str] = []
+    for model in (primary_model, fallback_model):
+        try:
+            kwargs: dict[str, Any] = {"model": model, "messages": messages, "temperature": temperature}
+            if "llama" in model:
+                kwargs["response_format"] = {"type": "json_object"}
+            response = client.chat.completions.create(**kwargs)
+            return clean_llm_json_response(response.choices[0].message.content or "")
+        except Exception as exc:
+            errors.append(f"{model}: {exc}")
+            print(f"[WARN] {errors[-1]}; attempting failover", file=sys.stderr)
+            time.sleep(1)
+    raise RuntimeError("All Groq models failed: " + " | ".join(errors))
+
+
+def typst_string(value: Any) -> str:
+    """Escape user/profile text for a Typst string literal."""
+    return json.dumps(str(value or ""), ensure_ascii=False)
+
+
+def generate_tailored_pdf(jd_text: str, output_pdf_path: str, profile: dict[str, Any], client: Groq,
+                          base_resume_text: str = "") -> None:
+    prompt = f"""Tailor this candidate's resume to the job description.
+Do not invent technologies, metrics, employers, dates, or experience. Mirror relevant JD terminology only when supported by the profile. Select 3-4 bullets per role.
+Return only JSON with summary (string), skills (array of strings), and experience (array of objects with title, company, dates, bullets).
+
+Master Profile:
+{json.dumps(profile, ensure_ascii=False)}
+
+Canonical Base Resume (use this as the source of truth for wording, projects, skills, and experience):
+{base_resume_text[:30000]}
+
+Job Description:
+{jd_text[:12000]}"""
+    result = call_groq_with_fallback(client, MODEL_RESUME, MODEL_REASONING, [
+        {"role": "system", "content": "You are an ATS resume optimizer. Output strict JSON only."},
+        {"role": "user", "content": prompt},
+    ], 0.15)
+    personal = profile.get("personal", {})
+    args = {
+        "name": f"{personal.get('first_name', '')} {personal.get('last_name', '')}".strip(),
+        "email": personal.get("email", ""), "phone": personal.get("phone", ""),
+        "linkedin": personal.get("linkedin", ""), "github": personal.get("github", ""),
+        "location": personal.get("location", ""), "summary": result.get("summary", ""),
+        "skills": result.get("skills", []), "experience": result.get("experience", []),
+        "projects": profile.get("projects", []), "education": profile.get("education", []),
+        "achievements": profile.get("achievements", []),
+    }
+    lines = [f'#import "template.typ": resume', "#show: resume.with("]
+    for key, value in args.items():
+        lines.append(f"  {key}: {typst_string(value) if key not in ('skills', 'experience') else json.dumps(value, ensure_ascii=False)},")
+    lines.append(")")
+    source = ROOT / "temp_generated_resume.typ"
+    try:
+        source.write_text("\n".join(lines), encoding="utf-8")
+        subprocess.run(["typst", "compile", str(source), output_pdf_path], check=True, cwd=ROOT)
+    finally:
+        source.unlink(missing_ok=True)
+
+
+def solve_form_fields(page: Page, profile: dict[str, Any], client: Groq) -> None:
+    elements = page.locator("input:not([type='hidden']):not([type='file']), textarea, select").all()
+    fields: list[dict[str, Any]] = []
+    element_map: dict[int, Any] = {}
+    for idx, el in enumerate(elements):
+        try:
+            if not el.is_visible():
+                continue
+            tag = el.evaluate("el => el.tagName.toLowerCase()")
+            input_type = el.get_attribute("type") or "text"
+            label = el.evaluate("""el => { let x=document.querySelector(`label[for='${el.id}']`) || el.closest('label') || el.parentElement?.querySelector('label'); return x?.innerText?.trim() || el.placeholder || el.name || el.id || ''; }""")
+            options = el.evaluate("el => Array.from(el.options).map(o => o.text.trim())") if tag == "select" else []
+            if label:
+                fields.append({"id": idx, "label": label, "tag": tag, "type": input_type, "options": options})
+                element_map[idx] = el
+        except Exception:
+            continue
+    if not fields:
+        return
+    messages = [{"role": "system", "content": "Answer application fields from candidate truth. Output strict JSON only."}, {"role": "user", "content": f"Candidate truth:\n{json.dumps(profile)}\nImportant rules: India work authorization is Yes with no sponsorship required. US work authorization is No and sponsorship is required. For demographic dropdowns, Indian may appear as Asian or South Asian; choose the exact available option using the profile aliases. Notice period is 2 months.\nFields:\n{json.dumps(fields)}\nReturn {{\"answers\":[{{\"id\":0,\"value\":\"...\"}}]}}."}]
+    for item in call_groq_with_fallback(client, MODEL_REASONING, MODEL_RESUME, messages, 0.0).get("answers", []):
+        idx, value = item.get("id"), str(item.get("value", "")).strip()
+        if idx not in element_map or not value:
+            continue
+        el = element_map[idx]
+        try:
+            tag, input_type = el.evaluate("el => el.tagName.toLowerCase()"), el.get_attribute("type") or "text"
+            if tag in ("input", "textarea") and input_type not in ("checkbox", "radio"):
+                el.fill(value)
+            elif tag == "select":
+                el.select_option(label=value)
+            elif input_type in ("checkbox", "radio") and value.lower() in ("yes", "true", "1", "agree", "i accept"):
+                el.check()
+        except Exception as exc:
+            print(f"[WARN] Could not set field {idx}: {exc}")
+
+
+def execute_job_pipeline(job_list: list[dict[str, Any]], profile: dict[str, Any] | None = None) -> None:
+    api_key = os.environ.get("GROQ_API_KEY")
+    if not api_key:
+        raise RuntimeError("GROQ_API_KEY environment variable is missing.")
+    profile = profile or load_profile()
+    base_resume_text = load_base_resume_text()
+    client = Groq(api_key=api_key)
+    conn = sqlite3.connect(ROOT / "applications.db")
+    conn.execute("CREATE TABLE IF NOT EXISTS applied_jobs (job_url TEXT PRIMARY KEY, company TEXT, status TEXT, details TEXT, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, attempts INTEGER DEFAULT 0)")
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(applied_jobs)")}
+    if "attempts" not in columns:
+        conn.execute("ALTER TABLE applied_jobs ADD COLUMN attempts INTEGER DEFAULT 0")
+    conn.commit()
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
+        page = browser.new_page(user_agent="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/122 Safari/537.36")
+        try:
+            for job in job_list:
+                url, company = job["url"], job.get("company", "Unknown")
+                prior = conn.execute("SELECT status, attempts FROM applied_jobs WHERE job_url = ?", (url,)).fetchone()
+                max_attempts = int(os.environ.get("MAX_ATTEMPTS", "2"))
+                if prior and (prior[0] == "SUCCESS" or int(prior[1] or 0) >= max_attempts):
+                    print(f"[SKIP] Already processed: {url}"); continue
+                pdf_path = ROOT / f"resume_{int(time.time())}.pdf"
+                try:
+                    print(f"[PROCESSING] {url} ({company}) score={job.get('score', '?')} skills={','.join(job.get('skill_hits', []))}")
+                    page.goto(url, timeout=45000, wait_until="networkidle")
+                    generate_tailored_pdf(page.inner_text("body")[:12000], str(pdf_path), profile, client, base_resume_text)
+                    file_input = page.locator("input[type='file']")
+                    if file_input.count(): file_input.first.set_input_files(str(pdf_path))
+                    solve_form_fields(page, profile, client)
+                    submit = page.locator("button[type='submit'], input[type='submit'], button:has-text('Submit Application'), button:has-text('Apply')")
+                    if not submit.count(): raise RuntimeError("No submit button found")
+                    submit.first.click(); page.wait_for_timeout(6000)
+                    conn.execute("INSERT INTO applied_jobs(job_url,company,status,details,attempts) VALUES(?,?,?,?,1) ON CONFLICT(job_url) DO UPDATE SET status='SUCCESS', details=excluded.details, attempts=applied_jobs.attempts+1, applied_at=CURRENT_TIMESTAMP", (url, company, "SUCCESS", "Application submitted successfully."))
+                    print(f"[SUCCESS] {url}")
+                except Exception as exc:
+                    conn.execute("INSERT INTO applied_jobs(job_url,company,status,details,attempts) VALUES(?,?,?,?,1) ON CONFLICT(job_url) DO UPDATE SET status='FAILED', details=excluded.details, attempts=applied_jobs.attempts+1, applied_at=CURRENT_TIMESTAMP", (url, company, "FAILED", str(exc)))
+                    print(f"[ERROR] {url}: {exc}", file=sys.stderr)
+                finally:
+                    conn.commit(); pdf_path.unlink(missing_ok=True); time.sleep(3)
+        finally:
+            browser.close(); conn.close()
+
+
+def run_worker() -> None:
+    """Continuously discover, rank, and apply to new relevant openings."""
+    profile = load_profile()
+    sources = env_json("JOB_SOURCES", [])
+    jobspy_enabled = os.environ.get("JOBSPY_ENABLED", "0").lower() in ("1", "true", "yes")
+    if not sources and not jobspy_enabled:
+        raise RuntimeError("Set JOB_SOURCES or enable broad discovery with JOBSPY_ENABLED=1.")
+    threshold = float(os.environ.get("MATCH_THRESHOLD", "0.45"))
+    interval = max(60, int(os.environ.get("SCAN_INTERVAL_SECONDS", "900")))
+    once = os.environ.get("RUN_ONCE", "0").lower() in ("1", "true", "yes")
+    while True:
+        openings = discover_jobs(sources) if sources else discover_jobs_with_jobspy(profile)
+        ranked: list[dict[str, Any]] = []
+        for job in openings:
+            score, hits = score_job(job, profile)
+            job["score"], job["skill_hits"] = score, hits
+            if score >= threshold and hits:
+                ranked.append(job)
+        ranked.sort(key=lambda item: item["score"], reverse=True)
+        print(f"[MATCHING] {len(ranked)}/{len(openings)} openings passed threshold {threshold}")
+        if ranked:
+            execute_job_pipeline(ranked, profile)
+        if once:
+            return
+        print(f"[IDLE] Next discovery scan in {interval} seconds")
+        time.sleep(interval)
+
+
+if __name__ == "__main__":
+    if os.environ.get("JOB_SOURCES") or os.environ.get("JOBSPY_ENABLED"):
+        run_worker()
+    else:
+        queue = json.loads(os.environ.get("JOB_QUEUE", "[]"))
+        if not queue:
+            print("Set JOB_SOURCES for discovery or JOB_QUEUE for direct URLs.", file=sys.stderr)
+            raise SystemExit(2)
+        execute_job_pipeline(queue)

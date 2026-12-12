@@ -1,0 +1,36 @@
+{
+  "personal": {
+    "first_name": "Jane",
+    "last_name": "Doe",
+    "email": "jane.doe.dev@gmail.com",
+    "phone": "+1-555-0199",
+    "location": "San Francisco, CA",
+    "linkedin": "https://linkedin.com/in/janedoe",
+    "github": "https://github.com/janedoe",
+    "website": "https://janedoe.dev"
+  },
+  "legal": {
+    "authorized_in_target_country": "Yes",
+    "requires_sponsorship": "No",
+    "requires_future_sponsorship": "No",
+    "work_authorization_status": "Citizen",
+    "veteran_status": "I am not a protected veteran",
+    "disability_status": "No, I do not have a disability",
+    "gender": "Decline to self-identify",
+    "race_ethnicity": "Decline to self-identify"
+  },
+  "preferences": {
+    "target_titles": ["Senior Backend Engineer", "Backend Engineer", "Software Engineer", "Platform Engineer"],
+    "minimum_base_salary": "140000",
+    "desired_salary": "165000",
+    "salary_currency": "USD",
+    "notice_period_weeks": "2",
+    "willing_to_relocate": "No",
+    "remote_preference": "Remote Only"
+  },
+  "master_skills": ["Python", "FastAPI", "Django", "PostgreSQL", "Redis", "Docker", "Kubernetes", "AWS", "Playwright", "Distributed Systems"],
+  "experience": [
+    {"title": "Senior Backend Engineer", "company": "Nexus Systems", "dates": "2021 - Present", "bullets": ["Architected and deployed asynchronous microservices in Python (FastAPI) processing 25,000 requests/sec with Redis caching.", "Redesigned relational PostgreSQL schemas, optimizing query latency by 42% on high-throughput database tables.", "Automated continuous integration and deployment pipelines using GitHub Actions, Docker, and AWS ECS.", "Implemented end-to-end telemetry and alerting using Prometheus and Grafana, maintaining 99.98% service uptime."]},
+    {"title": "Software Engineer", "company": "CloudScale Labs", "dates": "2019 - 2021", "bullets": ["Developed resilient REST and GraphQL APIs using Python, PostgreSQL, and Celery task queues.", "Reduced cloud infrastructure expenditure by 30% via automated resource right-sizing and spot instance orchestration on AWS.", "Authored comprehensive end-to-end and integration test suites, increasing overall code test coverage from 68% to 94%."]}
+  ]
+}
