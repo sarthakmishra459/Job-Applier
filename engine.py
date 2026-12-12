@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from groq import Groq
-from playwright.sync_api import Page, sync_playwright
+from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError, sync_playwright
 import requests
 from dotenv import load_dotenv
 from pypdf import PdfReader
@@ -101,7 +101,7 @@ def discover_jobs_with_jobspy(profile: dict[str, Any]) -> list[dict[str, Any]]:
     except Exception as exc:
         raise RuntimeError("Install python-jobspy or disable JOBSPY_ENABLED") from exc
     preferences = profile.get("preferences", {})
-    sites = env_json("JOBSPY_SITES", ["indeed", "linkedin", "zip_recruiter", "glassdoor", "naukri"])
+    sites = env_json("JOBSPY_SITES", ["indeed", "naukri"])
     locations = env_json("JOBSPY_LOCATIONS", ["India", "Remote"])
     titles = preferences.get("search_terms") or preferences.get("target_titles", ["Software Engineer"])
     found: list[dict[str, Any]] = []
@@ -113,7 +113,7 @@ def discover_jobs_with_jobspy(profile: dict[str, Any]) -> list[dict[str, Any]]:
                                    hours_old=int(os.environ.get("JOBSPY_HOURS_OLD", "72")),
                                    country_indeed="India" if location == "India" else "USA")
                 for row in rows.to_dict("records"):
-                    url = row.get("job_url") or row.get("job_url_direct")
+                    url = row.get("job_url_direct") or row.get("job_url")
                     if not url:
                         continue
                     found.append({"url": url, "company": row.get("company", "Unknown"),
@@ -320,7 +320,15 @@ def execute_job_pipeline(job_list: list[dict[str, Any]], profile: dict[str, Any]
                 pdf_path = ROOT / f"resume_{int(time.time())}.pdf"
                 try:
                     print(f"[PROCESSING] {url} ({company}) score={job.get('score', '?')} skills={','.join(job.get('skill_hits', []))}")
-                    page.goto(url, timeout=45000, wait_until="networkidle")
+                    try:
+                        page.goto(url, timeout=45000, wait_until="domcontentloaded")
+                    except PlaywrightTimeoutError:
+                        # Job boards often keep analytics/streaming requests open.
+                        # Continue when the document itself loaded enough to inspect.
+                        if not page.locator("body").count():
+                            raise
+                        print(f"[WARN] Navigation timed out after document load: {url}", file=sys.stderr)
+                    page.wait_for_timeout(2500)
                     generate_tailored_pdf(page.inner_text("body")[:12000], str(pdf_path), profile, client, base_resume_text)
                     file_input = page.locator("input[type='file']")
                     if file_input.count(): file_input.first.set_input_files(str(pdf_path))
