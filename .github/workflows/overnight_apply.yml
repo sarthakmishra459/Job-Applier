@@ -35,7 +35,7 @@ jobs:
         env:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          GEMINI_MODEL: gemini-2.5-flash-lite
+          GEMINI_MODEL: gemini-3.5-flash-lite
           GEMINI_MAX_OUTPUT_TOKENS: '1400'
           GROQ_RESUME_MODEL: openai/gpt-oss-20b
           GROQ_REASONING_MODEL: openai/gpt-oss-120b

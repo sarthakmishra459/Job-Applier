@@ -35,7 +35,7 @@ The engine deduplicates by URL, retries failed applications up to `MAX_ATTEMPTS`
 
 ### Gemini fallback
 
-Set `GEMINI_API_KEY` locally in `.env` and add a repository secret with the same name for GitHub Actions. Groq is tried first; Gemini `gemini-2.5-flash-lite` is used automatically when Groq is unavailable, rate-limited, quota-exhausted, or returns an unusable response. Google’s free tier has model and quota limits, so it is a fallback rather than an unlimited provider. Do not put either API key in workflow YAML or commit them.
+Set `GEMINI_API_KEY` locally in `.env` and add a repository secret with the same name for GitHub Actions. Groq is tried first; Gemini `gemini-3.5-flash-lite` is used automatically when Groq is unavailable, rate-limited, quota-exhausted, or returns an unusable response. Google’s free tier has model and quota limits, so it is a fallback rather than an unlimited provider. Do not put either API key in workflow YAML or commit them.
 
 ### Groq connection troubleshooting
 

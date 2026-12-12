@@ -28,7 +28,7 @@ load_dotenv(ROOT / ".env")
 # These are current GPT-OSS defaults; override them in .env/Actions if needed.
 MODEL_RESUME = os.environ.get("GROQ_RESUME_MODEL", "openai/gpt-oss-20b")
 MODEL_REASONING = os.environ.get("GROQ_REASONING_MODEL", "openai/gpt-oss-120b")
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash-lite")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 DISCOVERY_TIMEOUT = 30
 
 
