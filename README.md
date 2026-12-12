@@ -33,6 +33,10 @@ These feeds expose public job postings without logging in. Applications are open
 
 The engine deduplicates by URL, retries failed applications up to `MAX_ATTEMPTS`, and stores outcomes in `applications.db`. `RUN_ONCE=1` is the safest smoke test before enabling unattended submissions.
 
+### Gemini fallback
+
+Set `GEMINI_API_KEY` locally in `.env` and add a repository secret with the same name for GitHub Actions. Groq is tried first; Gemini `gemini-2.5-flash-lite` is used automatically when Groq is unavailable, rate-limited, quota-exhausted, or returns an unusable response. Google’s free tier has model and quota limits, so it is a fallback rather than an unlimited provider. Do not put either API key in workflow YAML or commit them.
+
 ### Groq connection troubleshooting
 
 The engine performs a Groq preflight before opening application pages. `API reachable and key accepted` means the runner can reach Groq and the repository secret is valid. HTTP 401 means the `GROQ_API_KEY` Actions secret is missing, expired, or revoked; replace it in **Settings → Secrets and variables → Actions → Repository secrets**. A network error means the runner cannot reach `api.groq.com`, so retry from a fresh workflow run or use a self-hosted runner/network that permits outbound HTTPS. Never paste the key into workflow YAML or logs.

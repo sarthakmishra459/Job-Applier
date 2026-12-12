@@ -28,6 +28,7 @@ load_dotenv(ROOT / ".env")
 # These are current GPT-OSS defaults; override them in .env/Actions if needed.
 MODEL_RESUME = os.environ.get("GROQ_RESUME_MODEL", "openai/gpt-oss-20b")
 MODEL_REASONING = os.environ.get("GROQ_REASONING_MODEL", "openai/gpt-oss-120b")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash-lite")
 DISCOVERY_TIMEOUT = 30
 
 
@@ -188,13 +189,17 @@ def load_base_resume_text() -> str:
 def clean_llm_json_response(raw_text: str) -> dict[str, Any]:
     cleaned = re.sub(r"<think>.*?</think>", "", raw_text, flags=re.DOTALL | re.IGNORECASE).strip()
     cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE | re.DOTALL).strip()
-    try:
-        return json.loads(cleaned)
-    except json.JSONDecodeError:
-        match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
-        if not match:
-            raise
-        return json.loads(match.group(0))
+    decoder = json.JSONDecoder()
+    for start, char in enumerate(cleaned):
+        if char != "{":
+            continue
+        try:
+            value, _ = decoder.raw_decode(cleaned[start:])
+            if isinstance(value, dict):
+                return value
+        except json.JSONDecodeError:
+            continue
+    raise json.JSONDecodeError("No complete JSON object in model response", cleaned, 0)
 
 
 def groq_preflight(api_key: str) -> None:
@@ -227,27 +232,57 @@ def groq_retry_delay(exc: Exception, attempt: int) -> float:
     return min(10.0, 2 ** attempt)
 
 
-def call_groq_with_fallback(client: Groq, primary_model: str, fallback_model: str,
+def call_gemini(api_key: str, messages: list[dict[str, str]], temperature: float = 0.1) -> dict[str, Any]:
+    """Call Gemini lazily so Groq-only installations keep working."""
+    try:
+        from google import genai
+        from google.genai import types
+    except ImportError as exc:
+        raise RuntimeError("Install google-genai to use the Gemini fallback.") from exc
+    prompt = "\n\n".join(f"{item['role'].upper()}:\n{item['content']}" for item in messages)
+    client = genai.Client(api_key=api_key)
+    response = client.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            temperature=temperature,
+            max_output_tokens=int(os.environ.get("GEMINI_MAX_OUTPUT_TOKENS", "1400")),
+            response_mime_type="application/json",
+        ),
+    )
+    return clean_llm_json_response(response.text or "")
+
+
+def call_groq_with_fallback(client: Groq | None, primary_model: str, fallback_model: str,
                             messages: list[dict[str, str]], temperature: float = 0.1) -> dict[str, Any]:
     errors: list[str] = []
     retry_count = max(1, int(os.environ.get("GROQ_RETRIES", "3")))
     models = list(dict.fromkeys((primary_model, fallback_model)))
-    for model in models:
-        for attempt in range(1, retry_count + 1):
-            try:
-                kwargs: dict[str, Any] = {"model": model, "messages": messages, "temperature": temperature}
-                if os.environ.get("GROQ_JSON_MODE", "0") == "1":
-                    kwargs["response_format"] = {"type": "json_object"}
-                kwargs["max_tokens"] = int(os.environ.get("GROQ_MAX_COMPLETION_TOKENS", "1400"))
-                response = client.chat.completions.create(**kwargs)
-                return clean_llm_json_response(response.choices[0].message.content or "")
-            except Exception as exc:
-                errors.append(f"{model} attempt {attempt}/{retry_count}: {describe_groq_error(exc)}")
-                print(f"[WARN] {errors[-1]}", file=sys.stderr)
-                if attempt < retry_count:
-                    time.sleep(groq_retry_delay(exc, attempt))
-        print(f"[WARN] {model} failed after {retry_count} attempts; attempting failover", file=sys.stderr)
-    raise RuntimeError("All Groq models failed: " + " | ".join(errors))
+    if client is not None:
+        for model in models:
+            for attempt in range(1, retry_count + 1):
+                try:
+                    kwargs: dict[str, Any] = {"model": model, "messages": messages, "temperature": temperature}
+                    if os.environ.get("GROQ_JSON_MODE", "0") == "1":
+                        kwargs["response_format"] = {"type": "json_object"}
+                    kwargs["max_tokens"] = int(os.environ.get("GROQ_MAX_COMPLETION_TOKENS", "1400"))
+                    response = client.chat.completions.create(**kwargs)
+                    return clean_llm_json_response(response.choices[0].message.content or "")
+                except Exception as exc:
+                    errors.append(f"Groq {model} attempt {attempt}/{retry_count}: {describe_groq_error(exc)}")
+                    print(f"[WARN] {errors[-1]}", file=sys.stderr)
+                    if attempt < retry_count:
+                        time.sleep(groq_retry_delay(exc, attempt))
+            print(f"[WARN] Groq {model} failed; attempting next provider", file=sys.stderr)
+    gemini_key = os.environ.get("GEMINI_API_KEY")
+    if gemini_key:
+        try:
+            print(f"[LLM] Trying Gemini fallback model {GEMINI_MODEL}")
+            return call_gemini(gemini_key, messages, temperature)
+        except Exception as exc:
+            errors.append(f"Gemini {GEMINI_MODEL}: {describe_groq_error(exc)}")
+            print(f"[WARN] {errors[-1]}", file=sys.stderr)
+    raise RuntimeError("All configured LLM providers failed: " + " | ".join(errors))
 
 
 def typst_string(value: Any) -> str:
@@ -362,15 +397,43 @@ def solve_form_fields(page: Page, profile: dict[str, Any], client: Groq) -> None
             print(f"[WARN] Could not set field {idx}: {exc}")
 
 
+def find_application_submit(page: Page) -> Any:
+    """Close common overlays and select an application action, never sign-up/login."""
+    for selector in ("#system-ialert .system-ialert-close-button", "[role='dialog'] button[aria-label*='Close']"):
+        for element in page.locator(selector).all():
+            try:
+                if element.is_visible():
+                    element.click(force=True, timeout=2000)
+            except Exception:
+                pass
+    candidates = page.locator("button, input[type='submit']").all()
+    fallback = None
+    for element in candidates:
+        try:
+            if not element.is_visible() or not element.is_enabled():
+                continue
+            label = ((element.inner_text() if element.evaluate("el => el.tagName.toLowerCase() === 'button'") else element.get_attribute("value")) or "").strip().lower()
+            if any(term in label for term in ("sign up", "signup", "log in", "login", "register", "create account")):
+                continue
+            if "apply" in label or "submit application" in label:
+                return element
+            if fallback is None and ("submit" in label or not label):
+                fallback = element
+        except Exception:
+            continue
+    return fallback
+
+
 def execute_job_pipeline(job_list: list[dict[str, Any]], profile: dict[str, Any] | None = None) -> None:
     api_key = os.environ.get("GROQ_API_KEY")
-    if not api_key:
-        raise RuntimeError("GROQ_API_KEY environment variable is missing.")
+    if not api_key and not os.environ.get("GEMINI_API_KEY"):
+        raise RuntimeError("Set GROQ_API_KEY or GEMINI_API_KEY.")
     profile = profile or load_profile()
     base_resume_text = load_base_resume_text()
-    groq_preflight(api_key)
+    if api_key:
+        groq_preflight(api_key)
     timeout = float(os.environ.get("GROQ_TIMEOUT_SECONDS", "90"))
-    client = Groq(api_key=api_key, timeout=timeout, max_retries=0)
+    client = Groq(api_key=api_key, timeout=timeout, max_retries=0) if api_key else None
     conn = sqlite3.connect(ROOT / "applications.db")
     conn.execute("CREATE TABLE IF NOT EXISTS applied_jobs (job_url TEXT PRIMARY KEY, company TEXT, status TEXT, details TEXT, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, attempts INTEGER DEFAULT 0)")
     columns = {row[1] for row in conn.execute("PRAGMA table_info(applied_jobs)")}
@@ -403,12 +466,15 @@ def execute_job_pipeline(job_list: list[dict[str, Any]], profile: dict[str, Any]
                     file_input = page.locator("input[type='file']")
                     if file_input.count(): file_input.first.set_input_files(str(pdf_path))
                     solve_form_fields(page, profile, client)
-                    submit = page.locator("button[type='submit'], input[type='submit'], button:has-text('Submit Application'), button:has-text('Apply')")
-                    if not submit.count(): raise RuntimeError("No submit button found")
-                    submit.first.click(); page.wait_for_timeout(6000)
+                    submit = find_application_submit(page)
+                    if submit is None: raise RuntimeError("No safe application submit button found")
+                    submit.click(timeout=30000); page.wait_for_timeout(6000)
                     conn.execute("INSERT INTO applied_jobs(job_url,company,status,details,attempts) VALUES(?,?,?,?,1) ON CONFLICT(job_url) DO UPDATE SET status='SUCCESS', details=excluded.details, attempts=applied_jobs.attempts+1, applied_at=CURRENT_TIMESTAMP", (url, company, "SUCCESS", "Application submitted successfully."))
                     print(f"[SUCCESS] {url}")
                 except Exception as exc:
+                    if "Groq daily token quota is exhausted" in str(exc):
+                        print(f"[FATAL] {exc}", file=sys.stderr)
+                        raise
                     conn.execute("INSERT INTO applied_jobs(job_url,company,status,details,attempts) VALUES(?,?,?,?,1) ON CONFLICT(job_url) DO UPDATE SET status='FAILED', details=excluded.details, attempts=applied_jobs.attempts+1, applied_at=CURRENT_TIMESTAMP", (url, company, "FAILED", str(exc)))
                     print(f"[ERROR] {url}: {exc}", file=sys.stderr)
                 finally:
