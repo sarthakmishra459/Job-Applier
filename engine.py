@@ -255,6 +255,25 @@ def typst_string(value: Any) -> str:
     return json.dumps(str(value or ""), ensure_ascii=False)
 
 
+def typst_value(value: Any) -> str:
+    """Serialize profile data into Typst values, preserving arrays and records."""
+    if isinstance(value, dict):
+        fields = ", ".join(f"{key}: {typst_value(item)}" for key, item in value.items())
+        return f"({fields})"
+    if isinstance(value, (list, tuple)):
+        items = ", ".join(typst_value(item) for item in value)
+        if len(value) == 1:
+            items += ","
+        return f"({items})"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if value is None:
+        return "none"
+    if isinstance(value, (int, float)):
+        return str(value)
+    return typst_string(value)
+
+
 def generate_tailored_pdf(jd_text: str, output_pdf_path: str, profile: dict[str, Any], client: Groq,
                           base_resume_text: str = "") -> None:
     resume_profile = {
@@ -291,7 +310,7 @@ Job Description:
     }
     lines = [f'#import "template.typ": resume', "#show: resume.with("]
     for key, value in args.items():
-        lines.append(f"  {key}: {typst_string(value) if key not in ('skills', 'experience') else json.dumps(value, ensure_ascii=False)},")
+        lines.append(f"  {key}: {typst_value(value)},")
     lines.append(")")
     source = ROOT / "temp_generated_resume.typ"
     try:

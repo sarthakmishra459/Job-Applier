@@ -5,3 +5,4 @@ temp_generated_resume.typ
 resume_*.pdf
 __pycache__/
 *.py[cod]
+.tools

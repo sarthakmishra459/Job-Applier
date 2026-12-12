@@ -2,7 +2,7 @@
 #set text(font: "Liberation Sans", size: 9.5pt, fill: rgb("#111827"))
 #set par(justify: true, leading: 0.52em)
 
-#let resume(name: "", email: "", phone: "", linkedin: "", github: "", location: "", summary: "", skills: (), experience: (), projects: (), education: (), achievements: ()) = [
+#let resume(body, name: "", email: "", phone: "", linkedin: "", github: "", location: "", summary: "", skills: (), experience: (), projects: (), education: (), achievements: ()) = [
   align(center)[
     #text(size: 16pt, weight: "bold", fill: rgb("#000000"))[#name] \
     #v(2pt)
@@ -18,7 +18,7 @@
   #v(4pt)
   [== Technical Skills]
   #v(2pt)
-  #skills.join(" • ")
+  #for skill in skills [#skill #h(3pt)]
   #v(4pt)
   [== Work Experience]
   #v(2pt)
@@ -34,7 +34,7 @@
     #v(2pt)
     #for project in projects [
       #grid(columns: (1fr, auto), [#text(weight: "bold")[#project.name]], [#text(style: "italic")[#project.dates]])
-      #text(size: 8.5pt, fill: rgb("#374151"))[#project.technologies.join(", ")]
+      #text(size: 8.5pt, fill: rgb("#374151"))[#for technology in project.technologies [#technology #h(2pt)]]
       #for point in project.bullets [- #point]
       #v(2pt)
     ]
@@ -46,7 +46,7 @@
     #for item in education [
       #grid(columns: (1fr, auto), [#text(weight: "bold")[#item.degree] — #item.institution], [#text(style: "italic")[#item.dates]])
       #item.cgpa \ 
-      #item.coursework.join(", ")
+      #for course in item.coursework [#course #h(2pt)]
     ]
   ]
   #if achievements.len() > 0 [
