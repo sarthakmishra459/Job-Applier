@@ -271,8 +271,13 @@ def call_groq_with_fallback(client: Groq | None, primary_model: str, fallback_mo
                 except Exception as exc:
                     errors.append(f"Groq {model} attempt {attempt}/{retry_count}: {describe_groq_error(exc)}")
                     print(f"[WARN] {errors[-1]}", file=sys.stderr)
+                    if "tokens per day" in str(exc).lower() or "t[p]?d" in str(exc).lower():
+                        print("[WARN] Groq daily quota exhausted; skipping remaining Groq models", file=sys.stderr)
+                        break
                     if attempt < retry_count:
                         time.sleep(groq_retry_delay(exc, attempt))
+            if errors and "tokens per day" in errors[-1].lower():
+                break
             print(f"[WARN] Groq {model} failed; attempting next provider", file=sys.stderr)
     gemini_key = os.environ.get("GEMINI_API_KEY")
     if gemini_key:
@@ -282,6 +287,8 @@ def call_groq_with_fallback(client: Groq | None, primary_model: str, fallback_mo
         except Exception as exc:
             errors.append(f"Gemini {GEMINI_MODEL}: {describe_groq_error(exc)}")
             print(f"[WARN] {errors[-1]}", file=sys.stderr)
+    else:
+        print("[WARN] GEMINI_API_KEY is not configured; no LLM fallback is available", file=sys.stderr)
     raise RuntimeError("All configured LLM providers failed: " + " | ".join(errors))
 
 
@@ -398,30 +405,67 @@ def solve_form_fields(page: Page, profile: dict[str, Any], client: Groq) -> None
 
 
 def find_application_submit(page: Page) -> Any:
-    """Close common overlays and select an application action, never sign-up/login."""
-    for selector in ("#system-ialert .system-ialert-close-button", "[role='dialog'] button[aria-label*='Close']"):
+    """Dismiss consent overlays and select an explicit application action."""
+    # Some ATS-hosted pages show a Tealium consent dialog over the real Apply
+    # control.  Only click unambiguous consent/close controls; never force-click
+    # the application button through an overlay.
+    consent_selectors = (
+        "#__tealiumGDPRecModal button",
+        "#onetrust-banner-sdk button",
+        "#onetrust-close-btn-container button",
+    )
+    consent_terms = (
+        "accept all", "allow all", "agree", "accept", "save preferences",
+        "continue", "close", "got it", "i understand",
+    )
+    for selector in consent_selectors:
+        for element in page.locator(selector).all():
+            try:
+                if not element.is_visible() or not element.is_enabled():
+                    continue
+                label = " ".join(filter(None, (
+                    element.inner_text(),
+                    element.get_attribute("aria-label"),
+                    element.get_attribute("title"),
+                ))).strip().lower()
+                if any(term in label for term in consent_terms):
+                    element.click(timeout=3000)
+                    page.wait_for_timeout(250)
+                    break
+            except Exception:
+                pass
+    for selector in (
+        "#system-ialert .system-ialert-close-button",
+        "[role='dialog'] button[aria-label*='Close']",
+        "#__tealiumGDPRecModal button[aria-label*='Close']",
+    ):
         for element in page.locator(selector).all():
             try:
                 if element.is_visible():
-                    element.click(force=True, timeout=2000)
+                    element.click(timeout=2000)
             except Exception:
                 pass
-    candidates = page.locator("button, input[type='submit']").all()
-    fallback = None
+    candidates = page.locator(
+        "button, input[type='submit'], [role='button'], [role='link'][data-test-id*='apply']"
+    ).all()
     for element in candidates:
         try:
             if not element.is_visible() or not element.is_enabled():
                 continue
-            label = ((element.inner_text() if element.evaluate("el => el.tagName.toLowerCase() === 'button'") else element.get_attribute("value")) or "").strip().lower()
+            label = " ".join(filter(None, (
+                element.inner_text(),
+                element.get_attribute("value"),
+                element.get_attribute("aria-label"),
+                element.get_attribute("title"),
+                element.get_attribute("data-test-id"),
+            ))).strip().lower()
             if any(term in label for term in ("sign up", "signup", "log in", "login", "register", "create account")):
                 continue
             if "apply" in label or "submit application" in label:
                 return element
-            if fallback is None and ("submit" in label or not label):
-                fallback = element
         except Exception:
             continue
-    return fallback
+    return None
 
 
 def execute_job_pipeline(job_list: list[dict[str, Any]], profile: dict[str, Any] | None = None) -> None:
