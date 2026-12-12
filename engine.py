@@ -130,12 +130,54 @@ def discover_jobs_with_jobspy(profile: dict[str, Any]) -> list[dict[str, Any]]:
     return list(unique.values())
 
 
+def required_experience_years(text: str) -> float | None:
+    """Extract an explicit minimum experience requirement from a JD."""
+    normalized = re.sub(r"\s+", " ", text.lower())
+    patterns = (
+        r"(?:at least|minimum(?: of)?|requires?)[^\d]{0,20}(\d+(?:\.\d+)?)\s*\+?\s*years?",
+        r"(\d+(?:\.\d+)?)\s*\+\s*years?\s+(?:of\s+)?experience",
+        r"(\d+(?:\.\d+)?)\s*(?:-|to)\s*(\d+(?:\.\d+)?)\s+years?\s+(?:of\s+)?experience",
+        r"(?:at least|minimum(?: of)?|requires?)[^\d]{0,20}(\d+(?:\.\d+)?)\s*months?",
+    )
+    values: list[float] = []
+    for index, pattern in enumerate(patterns):
+        for match in re.finditer(pattern, normalized):
+            value = float(match.group(1))
+            if index == 3:
+                value /= 12
+            values.append(value)
+    return max(values) if values else None
+
+
+def exceeds_experience_limit(job: dict[str, Any], profile: dict[str, Any]) -> bool:
+    """Reject seniority beyond the candidate's configured target range."""
+    preferences = profile.get("preferences", {})
+    configured = os.environ.get("MAX_EXPERIENCE_YEARS")
+    maximum = float(configured) if configured else float(preferences.get("maximum_required_experience_years", 1))
+    title = str(job.get("title", "")).lower()
+    description = str(job.get("description", ""))
+    senior_title = re.search(r"\b(senior|sr\.?|staff|principal|lead|manager|director|head|architect)\b", title)
+    required = required_experience_years(f"{title} {description}")
+    return bool(senior_title or (required is not None and required > maximum))
+
+
+def is_excluded_company(job: dict[str, Any], profile: dict[str, Any]) -> bool:
+    """Prevent applications to the candidate's current or explicitly excluded employers."""
+    excluded = profile.get("preferences", {}).get("excluded_companies", [])
+    company = str(job.get("company", "")).casefold()
+    return any(str(name).casefold() in company for name in excluded)
+
+
 def score_job(job: dict[str, Any], profile: dict[str, Any]) -> tuple[float, list[str]]:
     """Score an opening using profile skills, target titles, location, and preferences."""
     text = f"{job.get('title', '')} {job.get('description', '')}".lower()
     skills = [str(s) for s in profile.get("master_skills", [])]
     hits = [skill for skill in skills if re.search(r"(?<![a-z0-9])" + re.escape(skill.lower()) + r"(?![a-z0-9])", text)]
     preferences = profile.get("preferences", {})
+    if is_excluded_company(job, profile):
+        return 0.0, []
+    if exceeds_experience_limit(job, profile):
+        return 0.0, []
     job_type = str(job.get("job_type", "")).lower()
     if preferences.get("full_time_only") and job_type and any(term in job_type for term in ("intern", "part-time", "contract", "temporary", "freelance")):
         return 0.0, []

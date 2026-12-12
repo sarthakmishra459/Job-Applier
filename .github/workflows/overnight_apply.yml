@@ -55,6 +55,7 @@ jobs:
           JOBSPY_HOURS_OLD: '72'
           RUN_ONCE: '1'
           MATCH_THRESHOLD: '0.45'
+          MAX_EXPERIENCE_YEARS: '1'
         run: python engine.py
       - name: Persist application state
         run: |
