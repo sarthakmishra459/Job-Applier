@@ -34,6 +34,10 @@ jobs:
       - name: Run engine
         env:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GROQ_RESUME_MODEL: openai/gpt-oss-20b
+          GROQ_REASONING_MODEL: openai/gpt-oss-120b
+          GROQ_TIMEOUT_SECONDS: '90'
+          GROQ_RETRIES: '3'
           PROFILE_TRUTH: ${{ secrets.PROFILE_TRUTH }}
           JOB_SOURCES: ${{ secrets.JOB_SOURCES }}
           JOBSPY_ENABLED: '1'

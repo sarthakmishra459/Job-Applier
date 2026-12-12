@@ -24,8 +24,10 @@ from docx import Document
 
 ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / ".env")
-MODEL_RESUME = "llama-3.3-70b-versatile"
-MODEL_REASONING = "deepseek-r1-distill-llama-70b"
+# Keep model selection configurable because Groq retires model IDs over time.
+# These are current GPT-OSS defaults; override them in .env/Actions if needed.
+MODEL_RESUME = os.environ.get("GROQ_RESUME_MODEL", "openai/gpt-oss-20b")
+MODEL_REASONING = os.environ.get("GROQ_REASONING_MODEL", "openai/gpt-oss-120b")
 DISCOVERY_TIMEOUT = 30
 
 
@@ -198,17 +200,21 @@ def clean_llm_json_response(raw_text: str) -> dict[str, Any]:
 def call_groq_with_fallback(client: Groq, primary_model: str, fallback_model: str,
                             messages: list[dict[str, str]], temperature: float = 0.1) -> dict[str, Any]:
     errors: list[str] = []
-    for model in (primary_model, fallback_model):
-        try:
-            kwargs: dict[str, Any] = {"model": model, "messages": messages, "temperature": temperature}
-            if "llama" in model:
+    retry_count = max(1, int(os.environ.get("GROQ_RETRIES", "3")))
+    models = list(dict.fromkeys((primary_model, fallback_model)))
+    for model in models:
+        for attempt in range(1, retry_count + 1):
+            try:
+                kwargs: dict[str, Any] = {"model": model, "messages": messages, "temperature": temperature}
                 kwargs["response_format"] = {"type": "json_object"}
-            response = client.chat.completions.create(**kwargs)
-            return clean_llm_json_response(response.choices[0].message.content or "")
-        except Exception as exc:
-            errors.append(f"{model}: {exc}")
-            print(f"[WARN] {errors[-1]}; attempting failover", file=sys.stderr)
-            time.sleep(1)
+                response = client.chat.completions.create(**kwargs)
+                return clean_llm_json_response(response.choices[0].message.content or "")
+            except Exception as exc:
+                errors.append(f"{model} attempt {attempt}/{retry_count}: {exc}")
+                print(f"[WARN] {errors[-1]}", file=sys.stderr)
+                if attempt < retry_count:
+                    time.sleep(min(10, 2 ** attempt))
+        print(f"[WARN] {model} failed after {retry_count} attempts; attempting failover", file=sys.stderr)
     raise RuntimeError("All Groq models failed: " + " | ".join(errors))
 
 
@@ -300,7 +306,8 @@ def execute_job_pipeline(job_list: list[dict[str, Any]], profile: dict[str, Any]
         raise RuntimeError("GROQ_API_KEY environment variable is missing.")
     profile = profile or load_profile()
     base_resume_text = load_base_resume_text()
-    client = Groq(api_key=api_key)
+    timeout = float(os.environ.get("GROQ_TIMEOUT_SECONDS", "90"))
+    client = Groq(api_key=api_key, timeout=timeout, max_retries=0)
     conn = sqlite3.connect(ROOT / "applications.db")
     conn.execute("CREATE TABLE IF NOT EXISTS applied_jobs (job_url TEXT PRIMARY KEY, company TEXT, status TEXT, details TEXT, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, attempts INTEGER DEFAULT 0)")
     columns = {row[1] for row in conn.execute("PRAGMA table_info(applied_jobs)")}
