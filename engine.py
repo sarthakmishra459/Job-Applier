@@ -220,6 +220,13 @@ def describe_groq_error(exc: Exception) -> str:
     return f"{type(exc).__name__}: {exc}{detail}"
 
 
+def groq_retry_delay(exc: Exception, attempt: int) -> float:
+    match = re.search(r"try again in ([0-9.]+)s", str(exc), flags=re.IGNORECASE)
+    if match:
+        return min(60.0, float(match.group(1)) + 1.0)
+    return min(10.0, 2 ** attempt)
+
+
 def call_groq_with_fallback(client: Groq, primary_model: str, fallback_model: str,
                             messages: list[dict[str, str]], temperature: float = 0.1) -> dict[str, Any]:
     errors: list[str] = []
@@ -229,14 +236,16 @@ def call_groq_with_fallback(client: Groq, primary_model: str, fallback_model: st
         for attempt in range(1, retry_count + 1):
             try:
                 kwargs: dict[str, Any] = {"model": model, "messages": messages, "temperature": temperature}
-                kwargs["response_format"] = {"type": "json_object"}
+                if os.environ.get("GROQ_JSON_MODE", "0") == "1":
+                    kwargs["response_format"] = {"type": "json_object"}
+                kwargs["max_tokens"] = int(os.environ.get("GROQ_MAX_COMPLETION_TOKENS", "1800"))
                 response = client.chat.completions.create(**kwargs)
                 return clean_llm_json_response(response.choices[0].message.content or "")
             except Exception as exc:
                 errors.append(f"{model} attempt {attempt}/{retry_count}: {describe_groq_error(exc)}")
                 print(f"[WARN] {errors[-1]}", file=sys.stderr)
                 if attempt < retry_count:
-                    time.sleep(min(10, 2 ** attempt))
+                    time.sleep(groq_retry_delay(exc, attempt))
         print(f"[WARN] {model} failed after {retry_count} attempts; attempting failover", file=sys.stderr)
     raise RuntimeError("All Groq models failed: " + " | ".join(errors))
 
@@ -248,18 +257,24 @@ def typst_string(value: Any) -> str:
 
 def generate_tailored_pdf(jd_text: str, output_pdf_path: str, profile: dict[str, Any], client: Groq,
                           base_resume_text: str = "") -> None:
+    resume_profile = {
+        "master_skills": profile.get("master_skills", []),
+        "experience": profile.get("experience", []),
+        "projects": [{"name": p.get("name"), "technologies": p.get("technologies", [])}
+                     for p in profile.get("projects", [])],
+    }
     prompt = f"""Tailor this candidate's resume to the job description.
 Do not invent technologies, metrics, employers, dates, or experience. Mirror relevant JD terminology only when supported by the profile. Select 3-4 bullets per role.
 Return only JSON with summary (string), skills (array of strings), and experience (array of objects with title, company, dates, bullets).
 
-Master Profile:
-{json.dumps(profile, ensure_ascii=False)}
+Relevant Candidate Facts:
+{json.dumps(resume_profile, ensure_ascii=False)}
 
 Canonical Base Resume (use this as the source of truth for wording, projects, skills, and experience):
-{base_resume_text[:30000]}
+{base_resume_text[:9000]}
 
 Job Description:
-{jd_text[:12000]}"""
+{jd_text[:7000]}"""
     result = call_groq_with_fallback(client, MODEL_RESUME, MODEL_REASONING, [
         {"role": "system", "content": "You are an ATS resume optimizer. Output strict JSON only."},
         {"role": "user", "content": prompt},
@@ -305,7 +320,12 @@ def solve_form_fields(page: Page, profile: dict[str, Any], client: Groq) -> None
             continue
     if not fields:
         return
-    messages = [{"role": "system", "content": "Answer application fields from candidate truth. Output strict JSON only."}, {"role": "user", "content": f"Candidate truth:\n{json.dumps(profile)}\nImportant rules: India work authorization is Yes with no sponsorship required. US work authorization is No and sponsorship is required. For demographic dropdowns, Indian may appear as Asian or South Asian; choose the exact available option using the profile aliases. Notice period is 2 months.\nFields:\n{json.dumps(fields)}\nReturn {{\"answers\":[{{\"id\":0,\"value\":\"...\"}}]}}."}]
+    application_truth = {
+        "personal": profile.get("personal", {}),
+        "legal": profile.get("legal", {}),
+        "preferences": {"notice_period": profile.get("preferences", {}).get("notice_period", "2 months")},
+    }
+    messages = [{"role": "system", "content": "Answer application fields from candidate truth. Output strict JSON only."}, {"role": "user", "content": f"Candidate truth:\n{json.dumps(application_truth, ensure_ascii=False)}\nImportant rules: India work authorization is Yes with no sponsorship required. US work authorization is No and sponsorship is required. For demographic dropdowns, Indian may appear as Asian or South Asian; choose the exact available option using the profile aliases. Notice period is 2 months.\nFields:\n{json.dumps(fields, ensure_ascii=False)}\nReturn {{\"answers\":[{{\"id\":0,\"value\":\"...\"}}]}}."}]
     for item in call_groq_with_fallback(client, MODEL_REASONING, MODEL_RESUME, messages, 0.0).get("answers", []):
         idx, value = item.get("id"), str(item.get("value", "")).strip()
         if idx not in element_map or not value:

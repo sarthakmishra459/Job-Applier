@@ -2,7 +2,7 @@
 #set text(font: "Liberation Sans", size: 9.5pt, fill: rgb("#111827"))
 #set par(justify: true, leading: 0.52em)
 
-#let resume(name: "", email: "", phone: "", linkedin: "", github: "", location: "", summary: "", skills: (), experience: (), projects: (), education: (), achievements: ()) = {
+#let resume(name: "", email: "", phone: "", linkedin: "", github: "", location: "", summary: "", skills: (), experience: (), projects: (), education: (), achievements: ()) = [
   align(center)[
     #text(size: 16pt, weight: "bold", fill: rgb("#000000"))[#name] \
     #v(2pt)
@@ -55,4 +55,4 @@
     #v(2pt)
     #for item in achievements [- #item]
   ]
-}
+]
