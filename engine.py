@@ -6,6 +6,7 @@ can be imported for validation and unit testing without external configuration.
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import re
 import sqlite3
@@ -14,6 +15,7 @@ import sys
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from groq import Groq
 from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError, sync_playwright
@@ -55,6 +57,104 @@ def normalize_job(job: dict[str, Any], source: str) -> dict[str, Any]:
             "description": job.get("descriptionPlain", "") or job.get("description", ""),
             "job_type": job.get("employmentType", "") or job.get("employment_type", ""),
             "published_at": job.get("publishedAt", "")}
+
+
+def canonical_job_url(url: str) -> str:
+    """Use one stable DB identity for a posting despite tracking parameters."""
+    parts = urlsplit(str(url).strip())
+    if not parts.scheme or not parts.netloc:
+        return str(url).strip()
+    tracking_prefixes = ("utm_", "ref", "source", "jobsite", "job_site", "gh_src")
+    query = [(key, value) for key, value in parse_qsl(parts.query, keep_blank_values=True)
+             if not (key.lower().startswith(tracking_prefixes) or key.lower() in {"fbclid", "gclid"})]
+    return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path.rstrip("/"), urlencode(query), ""))
+
+
+def find_prior_application(conn: sqlite3.Connection, url: str) -> tuple[Any, ...] | None:
+    """Find exact or legacy non-canonical records already in the SQLite ledger."""
+    prior = conn.execute(
+        "SELECT status, attempts, job_url FROM applied_jobs WHERE job_url = ?",
+        (url,),
+    ).fetchone()
+    if prior:
+        return prior
+    identity = canonical_job_url(url)
+    for candidate in conn.execute("SELECT status, attempts, job_url FROM applied_jobs"):
+        if canonical_job_url(candidate[2]) == identity:
+            return candidate
+    return None
+
+
+def submission_confirmed(page: Page, before_url: str) -> bool:
+    """Require an ATS confirmation signal before recording SUCCESS."""
+    try:
+        page.wait_for_timeout(2500)
+        body = page.locator("body").inner_text(timeout=5000).lower()
+    except Exception:
+        body = ""
+    confirmation_markers = (
+        "application submitted", "application has been submitted",
+        "thank you for applying", "thank you for your application",
+        "we received your application", "we've received your application",
+        "successfully applied", "your application was sent",
+        "application confirmation", "application received",
+    )
+    if any(marker in body for marker in confirmation_markers):
+        return True
+    current_url = page.url.lower()
+    return current_url != before_url.lower() and any(
+        marker in current_url for marker in ("confirmation", "submitted", "thank-you", "thankyou", "success")
+    )
+
+
+def detect_application_blocker(page: Page) -> str | None:
+    """Detect anti-bot/challenge pages before treating a click as an application."""
+    try:
+        body = page.locator("body").inner_text(timeout=5000).lower()
+    except Exception:
+        body = ""
+    markers = (
+        ("cloudflare challenge", "Cloudflare challenge"),
+        ("verify you are human", "human verification"),
+        ("checking your browser", "browser verification"),
+        ("challenge-platform", "Cloudflare challenge"),
+        ("cf-chl-", "Cloudflare challenge"),
+        ("captcha", "CAPTCHA"),
+        ("hcaptcha", "hCaptcha"),
+        ("recaptcha", "reCAPTCHA"),
+        ("access denied", "access denied"),
+    )
+    for marker, label in markers:
+        if marker in body:
+            return label
+    for selector in (
+        "iframe[src*='challenges.cloudflare.com']",
+        "iframe[src*='recaptcha']",
+        "iframe[src*='hcaptcha']",
+        "#challenge-running",
+        "#cf-chl-widget",
+        ".cf-turnstile",
+    ):
+        try:
+            if page.locator(selector).count() and page.locator(selector).first.is_visible():
+                return "anti-bot challenge"
+        except Exception:
+            continue
+    return None
+
+
+def save_application_evidence(page: Page, url: str, status: str) -> Path | None:
+    """Save a private-run evidence screenshot for success and blocked outcomes."""
+    try:
+        evidence_dir = ROOT / os.environ.get("EVIDENCE_DIR", "evidence")
+        evidence_dir.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
+        path = evidence_dir / f"{status.lower()}_{digest}.png"
+        page.screenshot(path=str(path), full_page=True, timeout=15000)
+        return path
+    except Exception as exc:
+        print(f"[WARN] Could not save application evidence: {exc}", file=sys.stderr)
+        return None
 
 
 def discover_jobs(sources: list[dict[str, str]]) -> list[dict[str, Any]]:
@@ -125,7 +225,7 @@ def discover_jobs_with_jobspy(profile: dict[str, Any]) -> list[dict[str, Any]]:
                                   "source": row.get("site", "jobspy")})
             except Exception as exc:
                 print(f"[WARN] JobSpy search failed for {title}/{location}: {exc}", file=sys.stderr)
-    unique = {job["url"]: job for job in found}
+    unique = {canonical_job_url(job["url"]): job for job in found}
     print(f"[DISCOVERY] JobSpy found {len(unique)} unique openings")
     return list(unique.values())
 
@@ -417,7 +517,8 @@ def solve_form_fields(page: Page, profile: dict[str, Any], client: Groq) -> None
             label = el.evaluate("""el => { let x=document.querySelector(`label[for='${el.id}']`) || el.closest('label') || el.parentElement?.querySelector('label'); return x?.innerText?.trim() || el.placeholder || el.name || el.id || ''; }""")
             options = el.evaluate("el => Array.from(el.options).map(o => o.text.trim())") if tag == "select" else []
             if label:
-                fields.append({"id": idx, "label": label, "tag": tag, "type": input_type, "options": options})
+                fields.append({"id": idx, "label": label, "tag": tag, "type": input_type,
+                               "required": bool(el.get_attribute("required")), "options": options})
                 element_map[idx] = el
         except Exception:
             continue
@@ -428,7 +529,7 @@ def solve_form_fields(page: Page, profile: dict[str, Any], client: Groq) -> None
         "legal": profile.get("legal", {}),
         "preferences": {"notice_period": profile.get("preferences", {}).get("notice_period", "2 months")},
     }
-    messages = [{"role": "system", "content": "Answer application fields from candidate truth. Output strict JSON only."}, {"role": "user", "content": f"Candidate truth:\n{json.dumps(application_truth, ensure_ascii=False)}\nImportant rules: India work authorization is Yes with no sponsorship required. US work authorization is No and sponsorship is required. For demographic dropdowns, Indian may appear as Asian or South Asian; choose the exact available option using the profile aliases. Notice period is 2 months.\nFields:\n{json.dumps(fields, ensure_ascii=False)}\nReturn {{\"answers\":[{{\"id\":0,\"value\":\"...\"}}]}}."}]
+    messages = [{"role": "system", "content": "Answer application fields from candidate truth. Output strict JSON only. Never invent an answer; omit fields whose answer is not supported by the candidate truth."}, {"role": "user", "content": f"Candidate truth:\n{json.dumps(application_truth, ensure_ascii=False)}\nImportant rules: India work authorization is Yes with no sponsorship required. US work authorization is No and sponsorship is required. For demographic dropdowns, Indian may appear as Asian or South Asian; choose the exact available option using the profile aliases. Notice period is 2 months.\nFields:\n{json.dumps(fields, ensure_ascii=False)}\nReturn {{\"answers\":[{{\"id\":0,\"value\":\"...\"}}]}}."}]
     for item in call_groq_with_fallback(client, MODEL_REASONING, MODEL_RESUME, messages, 0.0).get("answers", []):
         idx, value = item.get("id"), str(item.get("value", "")).strip()
         if idx not in element_map or not value:
@@ -446,8 +547,18 @@ def solve_form_fields(page: Page, profile: dict[str, Any], client: Groq) -> None
             print(f"[WARN] Could not set field {idx}: {exc}")
 
 
-def find_application_submit(page: Page) -> Any:
-    """Dismiss consent overlays and select an explicit application action."""
+def application_action_label(element: Any) -> str:
+    return " ".join(filter(None, (
+        element.inner_text(),
+        element.get_attribute("value"),
+        element.get_attribute("aria-label"),
+        element.get_attribute("title"),
+        element.get_attribute("data-test-id"),
+    ))).strip().lower()
+
+
+def find_application_submit(page: Page, allow_navigation: bool = False) -> Any:
+    """Dismiss consent overlays and select a safe application/form action."""
     # Some ATS-hosted pages show a Tealium consent dialog over the real Apply
     # control.  Only click unambiguous consent/close controls; never force-click
     # the application button through an overlay.
@@ -494,20 +605,38 @@ def find_application_submit(page: Page) -> Any:
         try:
             if not element.is_visible() or not element.is_enabled():
                 continue
-            label = " ".join(filter(None, (
-                element.inner_text(),
-                element.get_attribute("value"),
-                element.get_attribute("aria-label"),
-                element.get_attribute("title"),
-                element.get_attribute("data-test-id"),
-            ))).strip().lower()
+            label = application_action_label(element)
             if any(term in label for term in ("sign up", "signup", "log in", "login", "register", "create account")):
                 continue
-            if "apply" in label or "submit application" in label:
+            if any(term in label for term in ("apply", "submit", "send application", "finish application", "complete application")):
+                return element
+            if allow_navigation and re.search(r"\b(next|continue|review application|save and continue)\b", label):
                 return element
         except Exception:
             continue
     return None
+
+
+def missing_required_fields(page: Page) -> list[str]:
+    """Return visible required controls still empty after deterministic/LLM filling."""
+    missing: list[str] = []
+    elements = page.locator("input[required], textarea[required], select[required]").all()
+    for element in elements:
+        try:
+            if not element.is_visible():
+                continue
+            tag = element.evaluate("el => el.tagName.toLowerCase()")
+            input_type = (element.get_attribute("type") or "text").lower()
+            if input_type in ("checkbox", "radio"):
+                filled = element.is_checked()
+            else:
+                filled = bool(element.input_value().strip())
+            if not filled:
+                label = element.evaluate("""el => { let x=document.querySelector(`label[for='${el.id}']`) || el.closest('label') || el.parentElement?.querySelector('label'); return x?.innerText?.trim() || el.placeholder || el.name || el.id || 'required field'; }""")
+                missing.append(label)
+        except Exception:
+            continue
+    return missing
 
 
 def execute_job_pipeline(job_list: list[dict[str, Any]], profile: dict[str, Any] | None = None) -> None:
@@ -527,15 +656,25 @@ def execute_job_pipeline(job_list: list[dict[str, Any]], profile: dict[str, Any]
         conn.execute("ALTER TABLE applied_jobs ADD COLUMN attempts INTEGER DEFAULT 0")
     conn.commit()
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
-        page = browser.new_page(user_agent="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/122 Safari/537.36")
+        cdp_endpoint = os.environ.get("CDP_ENDPOINT", "").strip()
+        browser_headless = os.environ.get("BROWSER_HEADLESS", "1").lower() in ("1", "true", "yes")
+        if cdp_endpoint:
+            print(f"[BROWSER] Connecting to persistent Chrome via CDP: {cdp_endpoint}")
+            browser = playwright.chromium.connect_over_cdp(cdp_endpoint)
+            context = browser.contexts[0] if browser.contexts else browser.new_context()
+            owns_browser = False
+        else:
+            browser = playwright.chromium.launch(headless=browser_headless, args=["--no-sandbox", "--disable-dev-shm-usage"])
+            context = browser.new_context(user_agent="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/122 Safari/537.36")
+            owns_browser = True
+        page = context.new_page()
         try:
             for job in job_list:
                 url, company = job["url"], job.get("company", "Unknown")
-                prior = conn.execute("SELECT status, attempts FROM applied_jobs WHERE job_url = ?", (url,)).fetchone()
+                prior = find_prior_application(conn, url)
                 max_attempts = int(os.environ.get("MAX_ATTEMPTS", "2"))
-                if prior and (prior[0] == "SUCCESS" or int(prior[1] or 0) >= max_attempts):
-                    print(f"[SKIP] Already processed: {url}"); continue
+                if prior and (prior[0] in ("SUCCESS", "SUBMISSION_UNVERIFIED", "BLOCKED") or int(prior[1] or 0) >= max_attempts):
+                    print(f"[SKIP] Already recorded ({prior[0]}): {url}"); continue
                 pdf_path = ROOT / f"resume_{int(time.time())}.pdf"
                 try:
                     print(f"[PROCESSING] {url} ({company}) score={job.get('score', '?')} skills={','.join(job.get('skill_hits', []))}")
@@ -548,25 +687,62 @@ def execute_job_pipeline(job_list: list[dict[str, Any]], profile: dict[str, Any]
                             raise
                         print(f"[WARN] Navigation timed out after document load: {url}", file=sys.stderr)
                     page.wait_for_timeout(2500)
+                    blocker = detect_application_blocker(page)
+                    if blocker:
+                        raise RuntimeError(f"BLOCKED: {blocker} detected; manual application required")
                     generate_tailored_pdf(page.inner_text("body")[:12000], str(pdf_path), profile, client, base_resume_text)
-                    file_input = page.locator("input[type='file']")
-                    if file_input.count(): file_input.first.set_input_files(str(pdf_path))
-                    solve_form_fields(page, profile, client)
-                    submit = find_application_submit(page)
-                    if submit is None: raise RuntimeError("No safe application submit button found")
-                    submit.click(timeout=30000); page.wait_for_timeout(6000)
-                    conn.execute("INSERT INTO applied_jobs(job_url,company,status,details,attempts) VALUES(?,?,?,?,1) ON CONFLICT(job_url) DO UPDATE SET status='SUCCESS', details=excluded.details, attempts=applied_jobs.attempts+1, applied_at=CURRENT_TIMESTAMP", (url, company, "SUCCESS", "Application submitted successfully."))
-                    print(f"[SUCCESS] {url}")
+                    confirmed = False
+                    max_form_steps = max(1, int(os.environ.get("MAX_FORM_STEPS", "8")))
+                    for step in range(max_form_steps):
+                        blocker = detect_application_blocker(page)
+                        if blocker:
+                            raise RuntimeError(f"BLOCKED: {blocker} detected during form step {step + 1}")
+                        file_input = page.locator("input[type='file']")
+                        if file_input.count():
+                            file_input.first.set_input_files(str(pdf_path))
+                        solve_form_fields(page, profile, client)
+                        missing = missing_required_fields(page)
+                        if missing:
+                            raise RuntimeError(f"BLOCKED: required fields need review: {', '.join(missing[:8])}")
+                        submit = find_application_submit(page, allow_navigation=step > 0)
+                        if submit is None:
+                            raise RuntimeError(f"BLOCKED: no safe application action found at form step {step + 1}")
+                        action_label = application_action_label(submit)
+                        before_url = page.url
+                        submit.click(timeout=30000)
+                        page.wait_for_timeout(1500)
+                        blocker = detect_application_blocker(page)
+                        if blocker:
+                            raise RuntimeError(f"BLOCKED: {blocker} detected after form step {step + 1}")
+                        if submission_confirmed(page, before_url):
+                            confirmed = True
+                            break
+                        if any(term in action_label for term in ("submit", "send application", "finish application", "complete application")):
+                            raise RuntimeError("SUBMISSION_UNVERIFIED: final submit was clicked without ATS confirmation; automatic retry disabled")
+                    if confirmed:
+                        save_application_evidence(page, url, "SUCCESS")
+                        conn.execute("INSERT INTO applied_jobs(job_url,company,status,details,attempts) VALUES(?,?,?,?,1) ON CONFLICT(job_url) DO UPDATE SET status='SUCCESS', details=excluded.details, attempts=applied_jobs.attempts+1, applied_at=CURRENT_TIMESTAMP", (canonical_job_url(url), company, "SUCCESS", "ATS confirmation detected after submission."))
+                        print(f"[SUCCESS] Verified ATS confirmation: {url}")
+                    else:
+                        raise RuntimeError("SUBMISSION_UNVERIFIED: form flow ended without ATS confirmation; automatic retry disabled")
                 except Exception as exc:
                     if "Groq daily token quota is exhausted" in str(exc):
                         print(f"[FATAL] {exc}", file=sys.stderr)
                         raise
-                    conn.execute("INSERT INTO applied_jobs(job_url,company,status,details,attempts) VALUES(?,?,?,?,1) ON CONFLICT(job_url) DO UPDATE SET status='FAILED', details=excluded.details, attempts=applied_jobs.attempts+1, applied_at=CURRENT_TIMESTAMP", (url, company, "FAILED", str(exc)))
-                    print(f"[ERROR] {url}: {exc}", file=sys.stderr)
+                    error_text = str(exc)
+                    status = "BLOCKED" if error_text.startswith("BLOCKED:") else ("SUBMISSION_UNVERIFIED" if error_text.startswith("SUBMISSION_UNVERIFIED:") else "FAILED")
+                    if status in ("BLOCKED", "SUBMISSION_UNVERIFIED"):
+                        save_application_evidence(page, url, status)
+                    conn.execute("INSERT INTO applied_jobs(job_url,company,status,details,attempts) VALUES(?,?,?,?,1) ON CONFLICT(job_url) DO UPDATE SET status=excluded.status, details=excluded.details, attempts=applied_jobs.attempts+1, applied_at=CURRENT_TIMESTAMP", (canonical_job_url(url), company, status, error_text))
+                    print(f"[{status}] {url}: {error_text}", file=sys.stderr)
                 finally:
                     conn.commit(); pdf_path.unlink(missing_ok=True); time.sleep(3)
         finally:
-            browser.close(); conn.close()
+            if cdp_endpoint:
+                page.close()
+            elif owns_browser:
+                browser.close()
+            conn.close()
 
 
 def run_worker() -> None:

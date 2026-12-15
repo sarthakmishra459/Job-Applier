@@ -3,6 +3,7 @@ profile_truth.json
 *.env
 temp_generated_resume.typ
 resume_*.pdf
+evidence/
 __pycache__/
 *.py[cod]
 .tools

@@ -31,7 +31,18 @@ Do not use `my.greenhouse.io/dashboard` for discovery. That is a candidate dashb
 
 These feeds expose public job postings without logging in. Applications are opened at the public posting URL. If a company requires login, CAPTCHA, or a private portal, the engine records the job as blocked rather than bypassing that protection. Lever documents its Postings API as publicly accessible, and Ashby documents its public job-posting API. See the official [Lever Postings API](https://hire.lever.co/developer/support) and [Ashby public job posting API](https://developers.ashbyhq.com/docs/public-job-posting-api).
 
-The engine deduplicates by URL, retries failed applications up to `MAX_ATTEMPTS`, and stores outcomes in `applications.db`. `RUN_ONCE=1` is the safest smoke test before enabling unattended submissions.
+The engine deduplicates by canonical posting URL, retries only ordinary failures up to `MAX_ATTEMPTS`, and stores outcomes in `applications.db`. A job is marked `SUCCESS` only when the ATS page shows a submission confirmation after the click. Cloudflare, CAPTCHA, hCaptcha, reCAPTCHA, and access-denied pages are stored as `BLOCKED`; they are not bypassed or retried automatically. If the click occurs but no confirmation is detectable, it is stored as `SUBMISSION_UNVERIFIED` and is never retried automatically, preventing duplicate applications. `RUN_ONCE=1` is the safest smoke test before enabling unattended submissions.
+The browser flow supports multi-step ATS forms by filling each visible page, uploading the tailored resume when requested, and advancing through explicit Next/Continue controls until a final submit confirmation is found. Unknown required questions stop the application rather than inventing an answer. `MAX_FORM_STEPS` limits the number of pages processed per posting.
+
+For local persistent-browser mode, launch a separate Chrome profile with remote debugging, log in to the job portals once, then set `CDP_ENDPOINT=http://127.0.0.1:9222` and `BROWSER_HEADLESS=0` in `.env`. This lets the engine reuse that browser session and produces screenshots in `evidence/`. Do not commit the Chrome profile, cookies, or screenshots. GitHub-hosted Actions runners cannot connect to Chrome running on your personal computer; use a self-hosted runner if you want this mode to run from Actions.
+
+To run the same mode through GitHub Actions: add a Windows self-hosted runner from **Repository Settings → Actions → Runners → New self-hosted runner**, follow GitHub's generated setup commands, and keep that runner online on the same PC as Chrome. Then add repository **Variables** (not Secrets): `RUNNER_LABEL=self-hosted`, `CDP_ENDPOINT=http://127.0.0.1:9222`, and `BROWSER_HEADLESS=0`. Keep API keys and profile JSON under **Secrets**. The workflow remains on `ubuntu-latest` until `RUNNER_LABEL` is set, so it will not unexpectedly queue on a missing runner.
+
+Start the dedicated Chrome profile once from PowerShell (adjust the executable path if needed), log in manually to the portals, and leave it running:
+
+```powershell
+Start-Process "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" -ArgumentList '--remote-debugging-port=9222','--user-data-dir=C:\Users\sarth\JobApplierChrome'
+```
 
 ### Gemini fallback
 
